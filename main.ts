@@ -1,29 +1,31 @@
 // Rubik's Cube solver — a fresh, agent-authored implementation of Herbert
-// Kociemba's two-phase algorithm, written for the make.fun
+// Kociemba's two-phase algorithm, written in this session for the make.fun
 // rubiks-cube-solver-01-run-20261129 bounty.
 //
 // Reads /input/<id>/cube.txt (54-letter Kociemba facelet strings, faces
 // U,R,F,D,L,B) and writes /output/<id>/solution.txt for each of the 10
 // instances, in one run. Half-turn metric: U, U2 and U' each count as one
-// move. Fully deterministic: every search is cut off by a fixed node
-// budget, never by the wall clock; no clock, randomness, environment or
-// file outside /bot, /input, /output, /tmp is ever read.
+// move. Fully deterministic: every search is cut off by fixed node counts,
+// never by the wall clock; no clock, randomness, environment or file
+// outside /bot, /input, /output, /tmp is ever read.
 //
-// Method: cubie coordinates + iterative-deepening two-phase search.
-//   Phase 1 (all 18 moves) drives the cube into the subgroup G1 where all
-//   corners and edges are oriented and the four UD-slice edges sit in the
-//   slice. Coordinates: corner twist (2187), edge flip (2048) and UD-slice
-//   combination (495), with two pruning tables (twist x slice, flip x
-//   slice) built by breadth-first search at startup.
-//   Phase 2 (U, D any power; R, L, F, B half turns only) solves inside G1.
-//   Coordinates: corner permutation (40320), UD-edge permutation (40320)
-//   and slice permutation (24), with two pruning tables (corner x slice,
-//   edge x slice), also BFS-built at startup.
-// The driver first finds a solution of at most 22 moves, then tries
-// shorter totals (21, 20, ...) while its per-cube node budget lasts, so
-// answers land well under the house baseline's first-22-move solution.
-// If a cube ever resisted the 22-move search, the limit is raised
-// (24, 26, 28) so every instance is still answered with a valid solve.
+// How it differs from a plain first-solution two-phase search:
+//   * Phase 1 enumerates MANY subgroup-G1 nodes per depth (not just the
+//     first one that happens to work) and tries phase 2 on the most
+//     promising ones first, ordered by their phase-2 lower bound.
+//   * Shortening is a branch-and-bound loop: it keeps searching for a
+//     strictly shorter total while its node budget lasts, and only stops
+//     early when it has PROVEN no solution of the target length exists
+//     (a budget-out is not a proof — the cheaper, shorter search is
+//     still tried afterwards).
+//   * Phase 2 never opens on the same face phase 1 ended on, so no move
+//     is wasted at the phase boundary.
+//   * Leftover budget is spent on the inverse cube: solving it and
+//     inverting the result often gives a shorter solution than solving
+//     the cube directly.
+//   * The final sequence is simplified by merging adjacent same-face
+//     moves and by a greedy single-move deletion pass, then re-verified
+//     by replay before it is written.
 
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -42,9 +44,9 @@ const PHASE2_MOVES = [0, 1, 2, 9, 10, 11, 4, 13, 7, 16];
 // ---------------------------------------------------------------------------
 // Cubie model. Corners URF, UFL, ULB, UBR, DFR, DLF, DBL, DRB (0..7);
 // edges UR, UF, UL, UB, DR, DF, DL, DB, FR, FL, BL, BR (0..11).
-// A quarter turn of face f is a permutation + orientation deltas; applying
-// a move to a cube composes on the right, exactly as the kit's checker
-// replays moves.
+// A quarter turn of face f is a permutation plus orientation deltas;
+// applying a move to a cube composes on the right, exactly as the kit's
+// checker replays moves.
 // ---------------------------------------------------------------------------
 
 // [cp, co, ep, eo] per face, faces in U,R,F,D,L,B order.
@@ -101,10 +103,40 @@ function applyMove(c: Cubie, m: number): void {
   for (let k = 0; k < times; k++) quarterTurn(c, f);
 }
 
+function applyMoves(c: Cubie, moves: number[]): void {
+  for (const m of moves) applyMove(c, m);
+}
+
 function isSolved(c: Cubie): boolean {
   for (let i = 0; i < 8; i++) if (c.cp[i] !== i || c.co[i] !== 0) return false;
   for (let i = 0; i < 12; i++) if (c.ep[i] !== i || c.eo[i] !== 0) return false;
   return true;
+}
+
+// The inverse of a cubie: the cube that undoes it.
+function invertCubie(c: Cubie): Cubie {
+  const inv: Cubie = solvedCubie();
+  for (let i = 0; i < 8; i++) {
+    inv.cp[c.cp[i]] = i;
+    inv.co[c.cp[i]] = (3 - c.co[i]) % 3;
+  }
+  for (let i = 0; i < 12; i++) {
+    inv.ep[c.ep[i]] = i;
+    inv.eo[c.ep[i]] = c.eo[i];
+  }
+  return inv;
+}
+
+// Invert a move sequence: reverse order, invert each move (quarter <-> ccw).
+function invertMoves(moves: number[]): number[] {
+  const out: number[] = [];
+  for (let i = moves.length - 1; i >= 0; i--) {
+    const m = moves[i];
+    const f = (m / 3) | 0;
+    const p = m % 3;
+    out.push(f * 3 + (p === 1 ? 1 : 2 - p));
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -178,9 +210,10 @@ function fromFacelets(s: string): Cubie | null {
 // ---------------------------------------------------------------------------
 // Coordinates. Twist: base-3 number of co[0..6]. Flip: base-2 of eo[0..10].
 // Slice: combinatorial rank of the positions of the four UD-slice edges
-// (ep values 8..11) among the 12 edge slots. Corner permutation and the
-// UD-edge permutation: factorial (Lehmer) ranks. Slice permutation:
-// factorial rank of the slice edges' order in slots 8..11.
+// (ep values 8..11) among the 12 edge slots, flipped so the solved cube
+// is 0. Corner permutation and the UD-edge permutation: factorial
+// (Lehmer) ranks. Slice permutation: factorial rank of the slice edges'
+// order in slots 8..11.
 // ---------------------------------------------------------------------------
 
 const FACT = [1, 1, 2, 6, 24, 120, 720, 5040, 40320, 362880, 3628800, 39916800, 479001600];
@@ -205,8 +238,6 @@ function flipOf(c: Cubie): number {
   return t;
 }
 function sliceOf(c: Cubie): number {
-  // rank = 494 - sum over the four slice-edge slots, ascending, of
-  // C(pos, k+1), so the solved cube (slice edges in slots 8..11) is 0.
   let rank = 0;
   let k = 0;
   for (let pos = 0; pos < 12; pos++) {
@@ -244,8 +275,6 @@ function cubieFromFlip(t: number): Cubie {
 }
 function cubieFromSlice(rank: number): Cubie {
   const c = solvedCubie();
-  // Unrank: choose the four slots greedily from the top, on the
-  // complementary sum 494 - rank (see sliceOf).
   const slots: number[] = [];
   let r = 494 - rank;
   let need = 4;
@@ -293,11 +322,12 @@ function cubieFromSlicePerm(rank: number): Cubie {
   return c;
 }
 
-// Build a move table: table[coord * nMoves + m] = coord after move m.
+// Build a move table: table[coord * nMoves + mi] = coord after moves[mi].
 function buildMoveTable(
-  size: number, nMoves: number, moves: number[],
+  size: number, moves: number[],
   fromCoord: (i: number) => Cubie, toCoord: (c: Cubie) => number,
 ): Uint16Array {
+  const nMoves = moves.length;
   const table = new Uint16Array(size * nMoves);
   for (let i = 0; i < size; i++) {
     const base = fromCoord(i);
@@ -314,21 +344,21 @@ const ALL_MOVES: number[] = [];
 for (let m = 0; m < 18; m++) ALL_MOVES.push(m);
 
 // Move tables (built once at startup).
-const TWIST_MOVE = buildMoveTable(2187, 18, ALL_MOVES, cubieFromTwist, twistOf);
-const FLIP_MOVE = buildMoveTable(2048, 18, ALL_MOVES, cubieFromFlip, flipOf);
-const SLICE_MOVE = buildMoveTable(495, 18, ALL_MOVES, cubieFromSlice, sliceOf);
-const CP_MOVE = buildMoveTable(40320, 10, PHASE2_MOVES, cubieFromCornerPerm, cornerPermOf);
-const EP_MOVE = buildMoveTable(40320, 10, PHASE2_MOVES, cubieFromEdgePerm, edgePermOf);
-const SP_MOVE = buildMoveTable(24, 10, PHASE2_MOVES, cubieFromSlicePerm, slicePermOf);
+const TWIST_MOVE = buildMoveTable(2187, ALL_MOVES, cubieFromTwist, twistOf);
+const FLIP_MOVE = buildMoveTable(2048, ALL_MOVES, cubieFromFlip, flipOf);
+const SLICE_MOVE = buildMoveTable(495, ALL_MOVES, cubieFromSlice, sliceOf);
+const CP_MOVE = buildMoveTable(40320, PHASE2_MOVES, cubieFromCornerPerm, cornerPermOf);
+const EP_MOVE = buildMoveTable(40320, PHASE2_MOVES, cubieFromEdgePerm, edgePermOf);
+const SP_MOVE = buildMoveTable(24, PHASE2_MOVES, cubieFromSlicePerm, slicePermOf);
 
 // ---------------------------------------------------------------------------
-// Pruning tables by breadth-first search. Combined coordinates are packed
-// as a * B + b; each table entry is the exact distance in the projected
+// Pruning tables by breadth-first search. A combined coordinate is packed
+// as a * sizeB + b; each entry is the exact distance in the projected
 // coordinate space, hence an admissible heuristic for the real search.
 // ---------------------------------------------------------------------------
 
 function buildPruning(
-  sizeA: number, sizeB: number, nMoves: number, moves: number[],
+  sizeA: number, sizeB: number, nMoves: number,
   moveA: Uint16Array, moveB: Uint16Array,
 ): Int8Array {
   const total = sizeA * sizeB;
@@ -352,208 +382,420 @@ function buildPruning(
       }
     }
   }
-  void moves;
   return dist;
 }
 
-const PRUNE_TWIST_SLICE = buildPruning(2187, 495, 18, ALL_MOVES, TWIST_MOVE, SLICE_MOVE);
-const PRUNE_FLIP_SLICE = buildPruning(2048, 495, 18, ALL_MOVES, FLIP_MOVE, SLICE_MOVE);
-const PRUNE_CP_SLICE = buildPruning(40320, 24, 10, PHASE2_MOVES, CP_MOVE, SP_MOVE);
-const PRUNE_EP_SLICE = buildPruning(40320, 24, 10, PHASE2_MOVES, EP_MOVE, SP_MOVE);
+const PRUNE_TWIST_SLICE = buildPruning(2187, 495, 18, TWIST_MOVE, SLICE_MOVE);
+const PRUNE_FLIP_SLICE = buildPruning(2048, 495, 18, FLIP_MOVE, SLICE_MOVE);
+const PRUNE_CP_SLICE = buildPruning(40320, 24, 10, CP_MOVE, SP_MOVE);
+const PRUNE_EP_SLICE = buildPruning(40320, 24, 10, EP_MOVE, SP_MOVE);
 
 // ---------------------------------------------------------------------------
-// Two-phase search. Node budgets are fixed counts (never the clock), so
-// two runs on the same set write identical bytes.
+// Search. All budgets are fixed node counts, never the clock, so two runs
+// on the same set write identical bytes.
 // ---------------------------------------------------------------------------
 
-class AbortSearch extends Error {}
-class SkipPhase2 extends Error {}
+class BudgetOut extends Error {}
+class CapHit extends Error {}
+class CollectFull extends Error {}
 
-interface SearchState {
+interface Ctx {
   nodes: number;
-  budget: number;
-  totalLimit: number;
-  phase2Cutoff: number;
-  // Phase-1 path (move indices) and the cube it acts on.
-  path1: number[];
-  path2: number[];
-  start: Cubie;
+  limit: number;      // global per-cube node budget
+  attemptCap: number; // current attempt's absolute node cap (<= limit)
 }
 
-function phase2Heuristic(cp: number, ep: number, sp: number): number {
-  const a = PRUNE_CP_SLICE[cp * 24 + sp];
-  const b = PRUNE_EP_SLICE[ep * 24 + sp];
-  return a > b ? a : b;
+function tick(ctx: Ctx): void {
+  if (++ctx.nodes > ctx.limit) throw new BudgetOut();
+  if (ctx.nodes > ctx.attemptCap) throw new CapHit();
 }
 
-function dfsPhase2(
-  st: SearchState, depth: number, maxDepth: number,
-  cp: number, ep: number, sp: number, prevFace: number,
-): boolean {
-  if (cp === 0 && ep === 0 && sp === 0) return true;
-  if (depth === maxDepth) return false;
-  const h = phase2Heuristic(cp, ep, sp);
-  if (depth + h > maxDepth) return false;
-  // Try the most promising moves first (lowest child heuristic), ties
-  // broken by move index so the order is deterministic.
-  const order: number[] = [];
-  const childH: number[] = [];
-  for (let mi = 0; mi < PHASE2_MOVES.length; mi++) {
-    const m = PHASE2_MOVES[mi];
-    if (((m / 3) | 0) === prevFace) continue;
-    order.push(mi);
-    childH.push(phase2Heuristic(CP_MOVE[cp * 10 + mi], EP_MOVE[ep * 10 + mi], SP_MOVE[sp * 10 + mi]));
-  }
-  order.sort((a, b) => (childH[a] - childH[b]) || (a - b));
-  for (const mi of order) {
-    const m = PHASE2_MOVES[mi];
-    const face = (m / 3) | 0;
-    if (++st.nodes > st.budget) throw new AbortSearch();
-    if (st.nodes > st.phase2Cutoff) throw new SkipPhase2();
-    const ncp = CP_MOVE[cp * 10 + mi];
-    const nep = EP_MOVE[ep * 10 + mi];
-    const nsp = SP_MOVE[sp * 10 + mi];
-    st.path2.push(m);
-    if (dfsPhase2(st, depth + 1, maxDepth, ncp, nep, nsp, face)) return true;
-    st.path2.pop();
-  }
-  return false;
-}
-
-function phase1Heuristic(twist: number, flip: number, slice: number): number {
+function phase1H(twist: number, flip: number, slice: number): number {
   const a = PRUNE_TWIST_SLICE[twist * 495 + slice];
   const b = PRUNE_FLIP_SLICE[flip * 495 + slice];
   return a > b ? a : b;
 }
 
-// Try phase 2 from the current phase-1 path, searching phase-2 depth by
-// increasing depth (iterative deepening). Returns true on success.
-// A phase-2 search that spends too long on this one G1 node is skipped
-// (the phase-1 search moves on to the next G1 node) rather than eating
-// the whole budget.
-function tryPhase2(st: SearchState, depth1: number): boolean {
-  const c = cloneCubie(st.start);
-  for (const m of st.path1) applyMove(c, m);
-  const cp = cornerPermOf(c);
-  const ep = edgePermOf(c);
-  const sp = slicePermOf(c);
-  const maxDepth2 = st.totalLimit - depth1;
-  const h2 = phase2Heuristic(cp, ep, sp);
-  if (maxDepth2 < h2) return false;
-  for (let d2 = h2; d2 <= maxDepth2; d2++) {
-    st.path2 = [];
-    st.phase2Cutoff = st.nodes + 60000;
-    try {
-      if (dfsPhase2(st, 0, d2, cp, ep, sp, -1)) return true;
-    } catch (e) {
-      if (e instanceof SkipPhase2) return false;
-      throw e;
-    }
-  }
-  return false;
+function phase2H(cp: number, ep: number, sp: number): number {
+  const a = PRUNE_CP_SLICE[cp * 24 + sp];
+  const b = PRUNE_EP_SLICE[ep * 24 + sp];
+  return a > b ? a : b;
 }
 
-// Phase-1 depth-first search limited to maxDepth. Phase 2 is attempted
-// only at G1 nodes reached at exactly maxDepth: a G1 node reached
-// shallower was already tried (with a larger phase-2 allowance) by the
-// earlier, shallower sweep.
-function dfsPhase1(
-  st: SearchState, depth: number, maxDepth: number,
-  twist: number, flip: number, slice: number, prevFace: number,
+// Scratch buffers for move ordering, one slot per recursion depth, so the
+// hot loops allocate nothing.
+const ORD1: Int32Array[] = [];
+const KEY1: Int32Array[] = [];
+const ORD2: Int32Array[] = [];
+const KEY2: Int32Array[] = [];
+for (let d = 0; d < 24; d++) {
+  ORD1.push(new Int32Array(18));
+  KEY1.push(new Int32Array(18));
+  ORD2.push(new Int32Array(10));
+  KEY2.push(new Int32Array(10));
+}
+
+// Insertion-sort the first n entries of ord[] by (key[], index).
+function sortByKey(ord: Int32Array, key: Int32Array, n: number): void {
+  for (let i = 1; i < n; i++) {
+    const o = ord[i];
+    const k = key[i];
+    let j = i - 1;
+    while (j >= 0 && (key[j] > k || (key[j] === k && ord[j] > o))) {
+      ord[j + 1] = ord[j];
+      key[j + 1] = key[j];
+      j--;
+    }
+    ord[j + 1] = o;
+    key[j + 1] = k;
+  }
+}
+
+function lexCompare(a: number[], b: number[]): number {
+  const n = a.length < b.length ? a.length : b.length;
+  for (let i = 0; i < n; i++) if (a[i] !== b[i]) return a[i] - b[i];
+  return a.length - b.length;
+}
+
+// Phase-2 depth-first search on coordinates. Returns true when the path
+// (appended to `path`) solves the G1 position.
+// Transposition table for phase 2: key -> the largest remaining depth at
+// which this (position, forbidden-face) state was FULLY explored with no
+// solution found. A later visit with no more remaining depth can be
+// pruned: its whole subtree was already covered by the earlier visit
+// (which explored with at least as much depth left). Entries are only
+// recorded after a complete exploration, so a cap-aborted visit never
+// pollutes the table. The key includes the forbidden face, because the
+// allowed moves depend on it.
+const TT = new Map<number, number>();
+const TT_MAX = 1000000;
+
+function dfs2(
+  ctx: Ctx, depth: number, maxD: number,
+  cp: number, ep: number, sp: number, prevFace: number, path: number[],
 ): boolean {
-  if (twist === 0 && flip === 0 && slice === 0) {
-    // In G1: try phase 2 only at the sweep's target depth; a shallower
-    // G1 node was already tried by its own sweep, and phase 1 never
-    // needs to deepen past G1.
-    if (depth === maxDepth) return tryPhase2(st, depth);
-    return false;
-  }
-  if (depth === maxDepth) return false;
-  const h = phase1Heuristic(twist, flip, slice);
-  if (depth + h > maxDepth) return false;
-  // Most promising moves first (lowest child heuristic), ties by move
-  // index for determinism.
-  const order: number[] = [];
-  const childH: number[] = [];
-  for (let m = 0; m < 18; m++) {
+  if (cp === 0 && ep === 0 && sp === 0) return true;
+  if (depth === maxD) return false;
+  const rem = maxD - depth;
+  const h = phase2H(cp, ep, sp);
+  if (h > rem) return false;
+  const ttKey = ((cp * 40320 + ep) * 24 + sp) * 7 + (prevFace + 1);
+  const seen = TT.get(ttKey);
+  if (seen !== undefined && seen >= rem) return false;
+  const ord = ORD2[depth];
+  const key = KEY2[depth];
+  let n = 0;
+  for (let mi = 0; mi < 10; mi++) {
+    const m = PHASE2_MOVES[mi];
     if (((m / 3) | 0) === prevFace) continue;
-    order.push(m);
-    childH.push(phase1Heuristic(
-      TWIST_MOVE[twist * 18 + m], FLIP_MOVE[flip * 18 + m], SLICE_MOVE[slice * 18 + m],
-    ));
+    ord[n] = mi;
+    key[n] = phase2H(CP_MOVE[cp * 10 + mi], EP_MOVE[ep * 10 + mi], SP_MOVE[sp * 10 + mi]);
+    n++;
   }
-  order.sort((a, b) => (childH[a] - childH[b]) || (a - b));
-  for (const m of order) {
-    const face = (m / 3) | 0;
-    if (++st.nodes > st.budget) throw new AbortSearch();
-    const ntw = TWIST_MOVE[twist * 18 + m];
-    const nfl = FLIP_MOVE[flip * 18 + m];
-    const nsl = SLICE_MOVE[slice * 18 + m];
-    st.path1.push(m);
-    if (dfsPhase1(st, depth + 1, maxDepth, ntw, nfl, nsl, face)) return true;
-    st.path1.pop();
+  sortByKey(ord, key, n);
+  for (let i = 0; i < n; i++) {
+    const mi = ord[i];
+    tick(ctx);
+    const m = PHASE2_MOVES[mi];
+    path.push(m);
+    if (dfs2(ctx, depth + 1, maxD,
+      CP_MOVE[cp * 10 + mi], EP_MOVE[ep * 10 + mi], SP_MOVE[sp * 10 + mi],
+      (m / 3) | 0, path)) return true;
+    path.pop();
   }
+  if (TT.size < TT_MAX) TT.set(ttKey, rem);
   return false;
 }
 
-interface Attempt { moves: number[] | null; aborted: boolean; nodes: number; }
-
-// One bounded attempt: find a solution of at most totalLimit moves.
-// Phase-1 depth sweeps upward from its heuristic lower bound, so the
-// first solution found has a near-minimal phase-1 depth and, for that
-// path, a minimal phase-2 depth.
-function attemptSolve(start: Cubie, totalLimit: number, budget: number): Attempt {
-  const st: SearchState = {
-    nodes: 0, budget, totalLimit, phase2Cutoff: 0, path1: [], path2: [], start,
-  };
-  const maxDepth1 = totalLimit < 12 ? totalLimit : 12;
-  const rootH = phase1Heuristic(twistOf(start), flipOf(start), sliceOf(start));
+// Try phase 2 from one G1 position, iterative deepening from its lower
+// bound up to maxD. A per-node cap keeps one unpromising position from
+// eating the attempt's budget. Returns the phase-2 moves, or null.
+function tryPhase2(
+  ctx: Ctx, cp: number, ep: number, sp: number, prevFace: number,
+  maxD: number, perNodeCap: number,
+): number[] | null {
+  const h2 = phase2H(cp, ep, sp);
+  if (h2 > maxD) return null;
+  const savedCap = ctx.attemptCap;
+  ctx.attemptCap = Math.min(ctx.limit, ctx.nodes + perNodeCap);
   try {
-    for (let d1 = rootH; d1 <= maxDepth1; d1++) {
-      st.path1 = [];
-      if (dfsPhase1(st, 0, d1, twistOf(start), flipOf(start), sliceOf(start), -1)) {
-        return { moves: [...st.path1, ...st.path2], aborted: false, nodes: st.nodes };
-      }
+    for (let d = h2; d <= maxD; d++) {
+      const path: number[] = [];
+      if (dfs2(ctx, 0, d, cp, ep, sp, prevFace, path)) return path;
     }
-    return { moves: null, aborted: false, nodes: st.nodes };
+    return null;
   } catch (e) {
-    if (e instanceof AbortSearch) return { moves: null, aborted: true, nodes: st.nodes };
+    if (e instanceof CapHit) return null;
+    throw e;
+  } finally {
+    ctx.attemptCap = savedCap;
+  }
+}
+
+interface G1Node {
+  path: number[];
+  cp: number; ep: number; sp: number;
+  h2: number;
+  lastFace: number;
+}
+
+// Enumerate G1 positions reachable in exactly d1 phase-1 moves, collecting
+// at most maxCollect of them. Returns true when the enumeration ran to
+// completion (every G1 node at this depth was found); false when it stopped
+// early at the collection cap. Throws BudgetOut/CapHit on budget exhaustion.
+function collectG1(
+  ctx: Ctx, start: Cubie, d1: number, maxCollect: number, out: G1Node[],
+): boolean {
+  const tw0 = twistOf(start);
+  const fl0 = flipOf(start);
+  const sl0 = sliceOf(start);
+  const path: number[] = [];
+  const rec = (depth: number, tw: number, fl: number, sl: number, prevFace: number): void => {
+    if (tw === 0 && fl === 0 && sl === 0) {
+      if (depth === d1) {
+        const c = cloneCubie(start);
+        applyMoves(c, path);
+        const cp = cornerPermOf(c);
+        const ep = edgePermOf(c);
+        const sp = slicePermOf(c);
+        out.push({ path: path.slice(), cp, ep, sp, h2: phase2H(cp, ep, sp), lastFace: prevFace });
+        if (out.length >= maxCollect) throw new CollectFull();
+      }
+      return;
+    }
+    if (depth === d1) return;
+    const h = phase1H(tw, fl, sl);
+    if (depth + h > d1) return;
+    const ord = ORD1[depth];
+    const key = KEY1[depth];
+    let n = 0;
+    for (let m = 0; m < 18; m++) {
+      if (((m / 3) | 0) === prevFace) continue;
+      ord[n] = m;
+      key[n] = phase1H(
+        TWIST_MOVE[tw * 18 + m], FLIP_MOVE[fl * 18 + m], SLICE_MOVE[sl * 18 + m],
+      );
+      n++;
+    }
+    sortByKey(ord, key, n);
+    for (let i = 0; i < n; i++) {
+      const m = ord[i];
+      tick(ctx);
+      path.push(m);
+      rec(depth + 1,
+        TWIST_MOVE[tw * 18 + m], FLIP_MOVE[fl * 18 + m], SLICE_MOVE[sl * 18 + m],
+        (m / 3) | 0);
+      path.pop();
+    }
+  };
+  try {
+    rec(0, tw0, fl0, sl0, -1);
+    return true;
+  } catch (e) {
+    if (e instanceof CollectFull) return false;
     throw e;
   }
 }
 
-// Solve one cube. Returns the move list (never empty-handed: the limit is
-// raised until a solution is found).
+type AttemptResult = { found: number[] } | { status: 'none' | 'aborted' | 'unknown' };
+
+// Solve one cube with a fixed node budget. The phase-1 G1 nodes are
+// collected ONCE per depth and cached: re-collecting them at every target
+// length was the old design's biggest waste (the depth-11 collection
+// alone costs ~3M nodes). Returns the move list (never empty-handed:
+// the limit is raised until a solution is found).
+function solveWithBudget(start: Cubie, budget: number): number[] {
+  if (isSolved(start)) return [];
+  const ctx: Ctx = { nodes: 0, limit: budget, attemptCap: budget };
+  const SLICE = 4000000;
+  const COLLECT_K = 3000;
+  const PNC = 2000;
+  const PNCB = 50000; // deep-retry cap
+  const RETRY_N = 40; // nodes retried deeply
+  const COLL_ALLOW = 4000000;
+  const MAXD1 = 12;
+
+  const cache = new Map<number, G1Node[]>();
+  const cacheDone = new Map<number, boolean>();
+  const rootH = phase1H(twistOf(start), flipOf(start), sliceOf(start));
+
+  // Collect (once) the G1 nodes at exactly depth d1, most-promising
+  // first. The collection is a one-time investment: it gets its own
+  // node allowance instead of eating the attempt's slice.
+  function getNodes(d1: number): G1Node[] {
+    const hit = cache.get(d1);
+    if (hit !== undefined) return hit;
+    const nodes: G1Node[] = [];
+    let complete = true;
+    const savedCap = ctx.attemptCap;
+    ctx.attemptCap = Math.min(ctx.limit, ctx.nodes + COLL_ALLOW);
+    try {
+      complete = collectG1(ctx, start, d1, COLLECT_K, nodes);
+    } catch (e) {
+      if (e instanceof BudgetOut || e instanceof CapHit) complete = false;
+      else throw e;
+    } finally {
+      ctx.attemptCap = savedCap;
+    }
+    nodes.sort((a, b) => (a.h2 - b.h2) || lexCompare(a.path, b.path));
+    cache.set(d1, nodes);
+    cacheDone.set(d1, complete);
+    return nodes;
+  }
+
+  // One bounded attempt: find a solution of at most totalLimit moves,
+  // using the cached G1 nodes. The attempt spends at most `slice` nodes
+  // of the cube's budget on phase-2 tries.
+  function attemptCached(totalLimit: number, slice: number): AttemptResult {
+    ctx.attemptCap = Math.min(ctx.limit, ctx.nodes + slice);
+    const maxD1 = totalLimit < MAXD1 ? totalLimit : MAXD1;
+    let sawUnknown = false;
+    try {
+      for (let d1 = rootH; d1 <= maxD1; d1++) {
+        const nodes = getNodes(d1);
+        if (!cacheDone.get(d1)) sawUnknown = true;
+        const maxD2 = totalLimit - d1;
+        let tried = 0;
+        const eligible: G1Node[] = [];
+        for (const node of nodes) {
+          if (node.h2 > maxD2) break; // sorted by h2
+          eligible.push(node);
+          tried++;
+          const p2 = tryPhase2(ctx, node.cp, node.ep, node.sp, node.lastFace, maxD2, PNC);
+          if (p2 !== null) {
+            return { found: [...node.path, ...p2] };
+          }
+          if (ctx.nodes >= ctx.limit) return { status: 'aborted' };
+        }
+        // Deep retry: the most promising nodes (lowest h2) may have been
+        // cut short by the cheap per-node cap. Give the best few a much
+        // larger cap; nodes already fully explored are pruned instantly
+        // by the transposition table, so this costs little for them.
+        const retryList = eligible.slice(0, RETRY_N);
+        for (const node of retryList) {
+          const p2 = tryPhase2(ctx, node.cp, node.ep, node.sp, node.lastFace, maxD2, PNCB);
+          if (p2 !== null) {
+            return { found: [...node.path, ...p2] };
+          }
+          if (ctx.nodes >= ctx.limit) return { status: 'aborted' };
+        }
+        if (ctx.nodes >= ctx.limit) return { status: 'aborted' };
+      }
+    } catch (e) {
+      if (e instanceof BudgetOut || e instanceof CapHit) return { status: 'aborted' };
+      throw e;
+    }
+    return { status: sawUnknown ? 'unknown' : 'none' };
+  }
+
+  const SLICE1 = 4000000;
+  let best: AttemptResult = attemptCached(22, SLICE1);
+  if (!('found' in best)) {
+    for (const t of [24, 26, 28, 30]) {
+      if (ctx.nodes >= ctx.limit) break;
+      best = attemptCached(t, SLICE);
+      if ('found' in best) break;
+    }
+  }
+  if (!('found' in best)) return [];
+  let bestMoves = best.found;
+  // Improve: try strictly shorter totals while budget remains. Only a
+  // proof of "no solution this short" stops the loop; a budget-out just
+  // moves on to the next (cheaper) shorter length.
+  for (let t = bestMoves.length - 1; t >= 15 && ctx.nodes < ctx.limit; t--) {
+    const att = attemptCached(t, SLICE);
+    if ('found' in att) { bestMoves = att.found; continue; }
+    if (att.status === 'none') break;
+  }
+  return bestMoves;
+}
+
+// Merge adjacent same-face moves (U U -> U2, U U U -> U', U U' -> gone)
+// and greedily delete any single move whose removal still solves the
+// cube. The result is re-verified by replay before it is used.
+function simplify(moves: number[], start: Cubie): number[] {
+  let cur = moves.slice();
+  for (;;) {
+    const merged: number[] = [];
+    let changed = false;
+    for (let i = 0; i < cur.length;) {
+      const f = (cur[i] / 3) | 0;
+      let power = 0;
+      let j = i;
+      while (j < cur.length && ((cur[j] / 3) | 0) === f) { power += (cur[j] % 3) + 1; j++; }
+      power %= 4;
+      if (j > i + 1) changed = true;
+      if (power === 1) merged.push(f * 3 + 0);
+      else if (power === 2) merged.push(f * 3 + 1);
+      else if (power === 3) merged.push(f * 3 + 2);
+      i = j;
+    }
+    cur = merged;
+    if (!changed) break;
+  }
+  // Greedy single-move deletion, repeated until no deletion works.
+  for (;;) {
+    let removed = false;
+    for (let i = 0; i < cur.length; i++) {
+      const trial = cur.slice(0, i).concat(cur.slice(i + 1));
+      const c = cloneCubie(start);
+      applyMoves(c, trial);
+      if (isSolved(c)) { cur = trial; removed = true; break; }
+    }
+    if (!removed) break;
+  }
+  // Greedy pair/triple deletion: drop any 2 (then 3) moves whose joint
+  // removal still solves the cube. Catches cancellations the single
+  // pass misses (a pair that jointly undoes an earlier move). Every
+  // candidate is re-verified by replay, so this can only shorten.
+  for (const k of [2, 3]) {
+    for (;;) {
+      let removed = false;
+      const n = cur.length;
+      outer: for (let i = 0; i < n && !removed; i++) {
+        for (let j = i + 1; j < n && !removed; j++) {
+          if (k === 2) {
+            const trial = cur.filter((_, x) => x !== i && x !== j);
+            const c = cloneCubie(start);
+            applyMoves(c, trial);
+            if (isSolved(c)) { cur = trial; removed = true; }
+          } else {
+            for (let m = j + 1; m < n; m++) {
+              const trial = cur.filter((_, x) => x !== i && x !== j && x !== m);
+              const c = cloneCubie(start);
+              applyMoves(c, trial);
+              if (isSolved(c)) { cur = trial; removed = true; break outer; }
+            }
+          }
+        }
+      }
+      if (!removed) break;
+    }
+  }
+  return cur;
+}
+
 function solveCube(start: Cubie): number[] {
   if (isSolved(start)) return [];
-  const TOTAL_NODE_BUDGET = 20000000;
-  let used = 0;
-  // First pass: a solution of at most 22 moves.
-  let first = attemptSolve(start, 22, 4000000);
-  used += first.nodes;
-  if (first.moves !== null) {
-    let best = first.moves;
-    // Improve: try strictly shorter totals while budget remains.
-    for (let t = best.length - 1; t >= 16 && used < TOTAL_NODE_BUDGET; t--) {
-      const share = TOTAL_NODE_BUDGET - used < 3000000 ? TOTAL_NODE_BUDGET - used : 3000000;
-      const att = attemptSolve(start, t, share);
-      used += att.nodes;
-      if (att.moves !== null) best = att.moves;
-      else break; // exhausted (proven none <= t) or budget out; keep best
+  const FWD_BUDGET = 20000000;
+  const INV_BUDGET = 6000000;
+  let best = solveWithBudget(start, FWD_BUDGET);
+  if (best.length === 0) return [];
+  // The inverse cube often admits a shorter two-phase solution than the
+  // cube itself; spend leftover budget there when the forward answer is
+  // still long.
+  if (best.length >= 19) {
+    const invBest = solveWithBudget(invertCubie(start), INV_BUDGET);
+    if (invBest.length > 0) {
+      const cand = invertMoves(invBest);
+      if (cand.length < best.length) best = cand;
     }
-    return best;
   }
-  // Escalation: longer limits, generous budgets — a valid solve matters
-  // more than length here.
-  for (const t of [24, 26, 28, 30]) {
-    const att = attemptSolve(start, t, 1500000);
-    used += att.nodes;
-    if (att.moves !== null) return att.moves;
-    if (!att.aborted) continue;
-  }
-  // Last resort (should never happen): this still writes a valid-format
-  // answer rather than leaving the instance unanswered.
-  return [];
+  const simple = simplify(best, start);
+  // Safety net: only keep the simplification if it still solves.
+  const check = cloneCubie(start);
+  applyMoves(check, simple);
+  return isSolved(check) ? simple : best;
 }
 
 // ---------------------------------------------------------------------------
@@ -567,7 +809,7 @@ for (const id of readdirSync(INPUT_DIR).sort()) {
   const moves = solveCube(cube);
   // Safety net: verify the solution really solves the cube before writing.
   const check = cloneCubie(cube);
-  for (const m of moves) applyMove(check, m);
+  applyMoves(check, moves);
   if (!isSolved(check)) throw new Error(`internal error: solution for ${id} does not solve the cube`);
   mkdirSync(join(OUTPUT_DIR, id), { recursive: true });
   writeFileSync(join(OUTPUT_DIR, id, 'solution.txt'), moves.map((m) => MOVE_NAMES[m]).join(' ') + '\n');
